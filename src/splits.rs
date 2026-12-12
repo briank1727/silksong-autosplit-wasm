@@ -8,10 +8,11 @@ use utf16_lit::utf16;
 
 use crate::{
     silksong_memory::{
-        get_at_bench, get_health, get_heart_pieces, get_is_maggoted, get_max_health_base,
-        get_respawn_scene, get_silk_max, get_silk_spool_parts, is_discontinuity_scene, is_menu,
-        Env, SceneStore, CINEMATIC_STAG_TRAVEL, DEATH_RESPAWN_MARKER_INIT, GAME_STATE_PLAYING,
-        MENU_TITLE, NON_MENU_GAME_STATES, OPENING_SCENES,
+        get_at_bench, get_completed_quests, get_health, get_heart_pieces, get_is_maggoted,
+        get_max_health_base, get_respawn_scene, get_silk_max, get_silk_spool_parts,
+        is_discontinuity_scene, is_menu, Env, SceneStore, CINEMATIC_STAG_TRAVEL,
+        DEATH_RESPAWN_MARKER_INIT, GAME_STATE_PLAYING, MENU_TITLE, NON_MENU_GAME_STATES,
+        OPENING_SCENES,
     },
     store::Store,
     timer::{reached_up_to_split, should_split, SplitterAction},
@@ -1974,7 +1975,7 @@ pub enum Split {
     /// Splits when player picks up the Twisted Bud
     TwistedBud,
     /// Twisted Bud (Transition)
-    /// 
+    ///
     /// Splits on the transition after obtaining the Twisted Bud
     TwistedBudTrans,
     /// Steel Spines (Collectable)
@@ -1994,6 +1995,17 @@ pub enum Split {
     /// Splits when player picks up the Seeker's Soul
     SeekersSoul,
     // endregion: Collectables
+
+    // region: Wishes
+    /// Wish (Complete)
+    ///
+    /// Splits when completing a wish
+    OnCompleteWish,
+    /// Bone Bottom Donation 2 (Wish)
+    ///
+    /// Splits when completing the second Bone Bottom Donation
+    BoneBottomDonation2,
+    // endregion: Wishes
 }
 
 impl StoreWidget for Split {
@@ -2575,9 +2587,12 @@ pub fn transition_splits(
         // endregion: Tools
 
         // region: Collectables
-        Split::TwistedBudTrans => {
-           should_split(ss.changed() && store.get_collectable_amount(&utf16!("Wood Witch Item"), e).is_some_and(|n| n != 0))
-        }
+        Split::TwistedBudTrans => should_split(
+            ss.changed()
+                && store
+                    .get_collectable_amount(&utf16!("Wood Witch Item"), e)
+                    .is_some_and(|n| n != 0),
+        ),
         // endregion: Collectables
 
         // else
@@ -2657,6 +2672,18 @@ fn collectable_present_split(
         store
             .get_collectable_amount(item_utf16, e)
             .is_some_and(|n| n != 0),
+    )
+}
+
+fn quest_completed_split(
+    e: &Env,
+    store: &mut Store,
+    quest_utf16: &'static [u16],
+) -> Option<SplitterAction> {
+    should_split(
+        store
+            .get_quest_completed_pair(quest_utf16, e)
+            .is_some_and(|p| p.changed_to(&true)),
     )
 }
 
@@ -3586,6 +3613,17 @@ pub fn continuous_splits(split: &Split, e: &Env, store: &mut Store) -> Option<Sp
         }
         Split::SeekersSoul => collectable_present_split(e, store, &utf16!("Snare Soul Swamp Bug")),
         // endregion: Collectables
+
+        // region: Wishes
+        Split::OnCompleteWish => should_split(
+            store
+                .get_i32_pair_bang("completed_quests", &get_completed_quests, Some(e))
+                .is_some_and(|p| p.increased()),
+        ),
+        Split::BoneBottomDonation2 => {
+            quest_completed_split(e, store, &utf16!("Building Materials (Bridge)"))
+        }
+        // endregion: Wishes
 
         // else
         _ => should_split(false),

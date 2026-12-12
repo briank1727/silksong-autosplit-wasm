@@ -10,8 +10,8 @@ use asr::{
 #[cfg(feature = "split-index")]
 use crate::silksong_memory::get_timer_current_split_index;
 use crate::silksong_memory::{
-    find_collectable, find_tool, get_collectables_version, get_timer_state, get_tools_version,
-    read_collectable, read_tool, Env,
+    find_collectable, find_quest, find_tool, get_collectables_version, get_quests_version,
+    get_timer_state, get_tools_version, read_collectable, read_quest_completed, read_tool, Env,
 };
 
 struct StoreValue<A: 'static> {
@@ -187,6 +187,112 @@ impl CollectableCache {
     }
 }
 
+/// Caches the lookup of a single quest (wish) at a time: calls `find_quest`
+/// only when the QuestCompletionData version changes or a different quest is
+/// asked for, otherwise re-reads just the cached index.
+pub struct QuestCache {
+    version: Option<i32>,
+    quest: &'static [u16],
+    i: i32,
+    completed: Watcher<bool>,
+    interested: bool,
+    // TEMP DEBUG: last state printed by update_completed
+    debug_last: Option<(Option<i32>, i32, Option<bool>)>,
+}
+
+impl QuestCache {
+    fn new() -> Self {
+        QuestCache {
+            version: None,
+            quest: &[],
+            i: -1,
+            completed: Watcher::new(),
+            interested: false,
+            debug_last: None,
+        }
+    }
+
+    fn update_completed(&mut self, e: &Env) {
+        let new = get_quests_version(e.mem, e.pd);
+        if new.is_none() {
+            self.version = None;
+            self.i = -1;
+            self.completed.pair = None;
+        } else if self.version != new {
+            // TEMP DEBUG
+            asr::print_message(&alloc::format!(
+                "QuestCache: version {:?} -> {:?}, rescanning",
+                self.version,
+                new
+            ));
+            self.version = new;
+            if let Some((i, is_completed)) = find_quest(self.quest, e.mem, e.pd) {
+                self.i = i;
+                self.completed.update_infallible(is_completed);
+            } else {
+                // entry does not exist, assume not completed
+                self.i = -1;
+                self.completed.update_infallible(false);
+            }
+        } else if !self.i.is_negative() {
+            self.completed
+                .update(read_quest_completed(self.i, e.mem, e.pd));
+        } else {
+            // entry does not exist, assume not completed
+            self.completed.update_infallible(false);
+        }
+        // TEMP DEBUG
+        let state = (
+            self.version,
+            self.i,
+            self.completed.pair.as_ref().map(|p| p.current),
+        );
+        if self.debug_last != Some(state) {
+            asr::print_message(&alloc::format!(
+                "QuestCache: quest {:?} version {:?} i {} completed {:?}",
+                alloc::string::String::from_utf16_lossy(self.quest),
+                state.0,
+                state.1,
+                state.2
+            ));
+            self.debug_last = Some(state);
+        }
+    }
+
+    pub fn update_validity(&mut self, e: Option<&Env>) {
+        if self.interested {
+            if let Some(e) = e {
+                self.update_completed(e);
+            } else {
+                self.version = None;
+                self.i = -1;
+                self.completed.pair = None;
+            }
+        } else {
+            self.completed.pair = None;
+        }
+        self.interested = false;
+    }
+
+    pub fn get_completed_pair(
+        &mut self,
+        quest_utf16: &'static [u16],
+        e: &Env,
+    ) -> Option<&Pair<bool>> {
+        self.interested = true;
+        if self.quest != quest_utf16 {
+            self.version = None;
+            self.i = -1;
+            self.completed.pair = None;
+            self.quest = quest_utf16;
+            self.update_completed(e);
+        } else if self.completed.pair.is_none() {
+            self.update_completed(e);
+        }
+        self.completed.pair.as_ref()
+    }
+}
+
 pub struct Store {
     timer_state: StoreValue<TimerState>,
     #[cfg(feature = "split-index")]
@@ -196,6 +302,7 @@ pub struct Store {
     strings: BTreeMap<&'static str, StoreValue<String>>,
     tools: ToolCache,
     collectables: CollectableCache,
+    quests: QuestCache,
 }
 
 impl Store {
@@ -209,6 +316,7 @@ impl Store {
             strings: BTreeMap::new(),
             tools: ToolCache::new(),
             collectables: CollectableCache::new(),
+            quests: QuestCache::new(),
         }
     }
 
@@ -248,6 +356,14 @@ impl Store {
         e: &Env,
     ) -> Option<&Pair<i32>> {
         self.collectables.get_amount_pair(item_utf16, e)
+    }
+
+    pub fn get_quest_completed_pair(
+        &mut self,
+        quest_utf16: &'static [u16],
+        e: &Env,
+    ) -> Option<&Pair<bool>> {
+        self.quests.get_completed_pair(quest_utf16, e)
     }
 
     pub fn get_bool_pair(&mut self, key: &str) -> Option<Pair<bool>> {
@@ -313,6 +429,7 @@ impl Store {
         self.split_index.update(env);
         self.tools.update_validity(env);
         self.collectables.update_validity(env);
+        self.quests.update_validity(env);
         for v in self.bools.values_mut() {
             if v.update(env) {
                 v.interested = false;

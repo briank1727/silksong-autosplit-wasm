@@ -636,6 +636,10 @@ declare_pointers!(PlayerDataPointers {
     collectables_version: UnityPointer<5> = UnityPointer::new("GameManager", 0, &["_instance", "playerData", "Collectables", "0x18", "0x4c"]),
     // _instance.playerData.Collectables.RuntimeData._entries
     collectables_entries: UnityPointer<5> = UnityPointer::new("GameManager", 0, &["_instance", "playerData", "Collectables", "0x18", "0x18"]),
+    // _instance.playerData.QuestCompletionData.RuntimeData._version
+    quests_version: UnityPointer<5> = UnityPointer::new("GameManager", 0, &["_instance", "playerData", "QuestCompletionData", "0x18", "0x4c"]),
+    // _instance.playerData.QuestCompletionData.RuntimeData._entries
+    quests_entries: UnityPointer<5> = UnityPointer::new("GameManager", 0, &["_instance", "playerData", "QuestCompletionData", "0x18", "0x18"]),
 });
 
 // --------------------------------------------------------
@@ -992,6 +996,115 @@ pub fn read_collectable(i: i32, mem: &Memory, pd: &PlayerDataPointers) -> Option
     mem.process
         .read(p_entries + COLLECTABLE_AMOUNT_OFFSET + COLLECTABLE_ENTRY_STRIDE * i)
         .ok()
+}
+
+// --------------------------------------------------------
+
+// Dictionary<string, QuestCompletionData.Completion> entry:
+//   0x00 hashCode, 0x04 next, 0x08 key, 0x10 Completion { 0x0 HasBeenSeen,
+//   0x1 IsAccepted, 0x4 CompletedCount, 0x8 IsCompleted, 0x9 WasEverCompleted }
+const QUEST_ENTRY_STRIDE: usize = 0x20;
+const QUEST_KEY_OFFSET: usize = 0x08;
+const QUEST_IS_COMPLETED_OFFSET: usize = 0x18;
+
+/// Address of a field within the i-th entry of the quests dictionary
+fn quest_entry_field(p_entries: Address64, i: i32, offset: usize) -> Address64 {
+    p_entries + 0x20 + QUEST_ENTRY_STRIDE as i32 * i + offset as i32
+}
+
+pub fn get_quests_version(mem: &Memory, pd: &PlayerDataPointers) -> Option<i32> {
+    mem.deref(&pd.quests_version).ok()
+}
+
+pub fn find_quest(
+    quest_utf16: &[u16],
+    mem: &Memory,
+    pd: &PlayerDataPointers,
+) -> Option<(i32, bool)> {
+    const MAX_QUEST_ID_LENGTH: usize = 48;
+
+    let buf = &mut [0; MAX_QUEST_ID_LENGTH][..quest_utf16.len()];
+
+    let p_entries = mem.deref::<Address64, _>(&pd.quests_entries).ok()?;
+
+    let len_entries = mem.process.read::<i32>(p_entries + 0x18).ok()?;
+
+    if len_entries > 431 {
+        return None;
+    }
+
+    for i in 0..len_entries {
+        let p_string: Address64 = mem
+            .process
+            .read(quest_entry_field(p_entries, i, QUEST_KEY_OFFSET))
+            .ok()?;
+
+        // unused slots at the end of the entries array have no key
+        if p_string.is_null() {
+            continue;
+        }
+
+        let len_string: i32 = mem
+            .process
+            .read(p_string + mem.string_list_offsets.string_len)
+            .ok()?;
+
+        if len_string != quest_utf16.len() as i32 {
+            continue;
+        }
+
+        mem.process
+            .read_into_slice(p_string + mem.string_list_offsets.string_contents, buf)
+            .ok()?;
+
+        if buf != quest_utf16 {
+            continue;
+        }
+
+        let is_completed: bool = mem
+            .process
+            .read(quest_entry_field(p_entries, i, QUEST_IS_COMPLETED_OFFSET))
+            .ok()?;
+
+        return Some((i, is_completed));
+    }
+
+    None
+}
+
+pub fn read_quest_completed(i: i32, mem: &Memory, pd: &PlayerDataPointers) -> Option<bool> {
+    let p_entries = mem.deref::<Address64, _>(&pd.quests_entries).ok()?;
+
+    mem.process
+        .read(quest_entry_field(p_entries, i, QUEST_IS_COMPLETED_OFFSET))
+        .ok()
+}
+
+/// Counts the quests (wishes) that are currently completed
+pub fn get_completed_quests(e: Option<&Env>) -> Option<i32> {
+    let Env { mem, pd, .. } = e?;
+
+    let p_entries = mem.deref::<Address64, _>(&pd.quests_entries).ok()?;
+
+    let len_entries = mem.process.read::<i32>(p_entries + 0x18).ok()?;
+
+    if !(0..=431).contains(&len_entries) {
+        return None;
+    }
+
+    let entries: Vec<u8> = mem
+        .process
+        .read_vec(p_entries + 0x20, len_entries as usize * QUEST_ENTRY_STRIDE)
+        .ok()?;
+
+    let completed = entries
+        .chunks_exact(QUEST_ENTRY_STRIDE)
+        // unused slots at the end of the entries array have no key
+        .filter(|entry| entry[QUEST_KEY_OFFSET..QUEST_KEY_OFFSET + 8] != [0; 8])
+        .filter(|entry| entry[QUEST_IS_COMPLETED_OFFSET] != 0)
+        .count();
+
+    Some(completed as i32)
 }
 
 // --------------------------------------------------------
